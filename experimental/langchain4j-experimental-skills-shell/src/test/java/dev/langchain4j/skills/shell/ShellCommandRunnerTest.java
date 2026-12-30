@@ -237,4 +237,45 @@ class ShellCommandRunnerTest {
                 .satisfies(e -> assertThat(((ShellCommandRunner.TimeoutException) e).partialStdOut())
                         .contains("partial_output"));
     }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void should_timeout_when_background_process_keeps_output_open_on_unix() {
+        // the shell exits right away, but the background process inherits its stdout and stderr and keeps them open
+        long start = System.currentTimeMillis();
+
+        assertThatThrownBy(() -> ShellCommandRunner.run("echo started; sleep 0.5; sleep 15 &", null, 2))
+                .isInstanceOf(ShellCommandRunner.TimeoutException.class)
+                .hasMessageContaining("timed out")
+                .satisfies(e -> assertThat(((ShellCommandRunner.TimeoutException) e).partialStdOut())
+                        .contains("started"));
+
+        long elapsed = System.currentTimeMillis() - start;
+        assertThat(elapsed).isBetween(2_000L, 8_000L);
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void should_not_wait_for_background_process_with_redirected_output_on_unix()
+            throws IOException, InterruptedException {
+        long start = System.currentTimeMillis();
+
+        ShellCommandRunner.Result result =
+                ShellCommandRunner.run("sleep 15 > /dev/null 2>&1 & echo started", null, 10);
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.stdOut()).contains("started");
+        assertThat(System.currentTimeMillis() - start).isLessThan(5_000L);
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void should_capture_output_of_background_process_that_ends_before_timeout_on_unix()
+            throws IOException, InterruptedException {
+        ShellCommandRunner.Result result =
+                ShellCommandRunner.run("echo started; sleep 0.5; (sleep 1; echo finished) &", null, 10);
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.stdOut()).contains("started", "finished");
+    }
 }

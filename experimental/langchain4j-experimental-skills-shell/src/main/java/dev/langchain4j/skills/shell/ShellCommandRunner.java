@@ -24,6 +24,7 @@ class ShellCommandRunner {
     static final int DEFAULT_TIMEOUT_SECONDS = 30;
     private static final int DEFAULT_MAX_TIMEOUT_SECONDS = 5 * 60;
     private static final int DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024; // 10 MB
+    private static final long MIN_OUTPUT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     record Result(int exitCode, String stdOut, String stdErr) {
         boolean isSuccess() {
@@ -87,17 +88,22 @@ class ShellCommandRunner {
         try {
             AtomicBoolean timedOut = new AtomicBoolean(false);
 
-            Future<String> stdOutFuture = CompletableFuture.supplyAsync(
-                    () -> readStreamUnchecked(process.getInputStream(), maxOutputBytes, timedOut), executor);
-            Future<String> stdErrFuture = CompletableFuture.supplyAsync(
-                    () -> readStreamUnchecked(process.getErrorStream(), maxOutputBytes, timedOut), executor);
+            OutputTail stdOut = new OutputTail(maxOutputBytes);
+            OutputTail stdErr = new OutputTail(maxOutputBytes);
+            CompletableFuture<Void> outputFuture = CompletableFuture.allOf(
+                    CompletableFuture.runAsync(
+                            () -> readStreamUnchecked(process.getInputStream(), stdOut, timedOut), executor),
+                    CompletableFuture.runAsync(
+                            () -> readStreamUnchecked(process.getErrorStream(), stdErr, timedOut), executor));
 
             timeoutSeconds = getOrDefault(timeoutSeconds, DEFAULT_TIMEOUT_SECONDS);
             if (timeoutSeconds > DEFAULT_MAX_TIMEOUT_SECONDS) {
                 timeoutSeconds = DEFAULT_MAX_TIMEOUT_SECONDS;
             }
 
-            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+                    && waitForOutput(outputFuture, Math.max(deadline - System.nanoTime(), MIN_OUTPUT_WAIT_NANOS));
 
             if (!finished) {
                 timedOut.set(true);
@@ -121,26 +127,18 @@ class ShellCommandRunner {
                     process.getErrorStream().close();
                 } catch (IOException ignored) {
                 }
-                String partialStdOut = getPartialOutput(stdOutFuture);
-                String partialStdErr = getPartialOutput(stdErrFuture);
-                stdOutFuture.cancel(true);
-                stdErrFuture.cancel(true);
+                try {
+                    waitForOutput(outputFuture, TimeUnit.SECONDS.toNanos(2));
+                } catch (IOException ignored) {
+                }
                 throw new TimeoutException(
                         "Command timed out after " + timeoutSeconds + " seconds",
-                        partialStdOut,
-                        partialStdErr
+                        stdOut.toString(),
+                        stdErr.toString()
                 );
             }
 
-            try {
-                return new Result(process.exitValue(), stdOutFuture.get(), stdErrFuture.get());
-            } catch (ExecutionException e) {
-                Throwable cause = e.getCause();
-                if (cause instanceof UncheckedIOException uncheckedIOException) {
-                    cause = uncheckedIOException.getCause();
-                }
-                throw new IOException("Failed to read process output", cause);
-            }
+            return new Result(process.exitValue(), stdOut.toString(), stdErr.toString());
         } catch (TimeoutException e) {
             throw e;
         } catch (Exception e) {
@@ -149,38 +147,41 @@ class ShellCommandRunner {
         }
     }
 
-    private static String getPartialOutput(Future<String> future) {
+    /**
+     * Waits until both output streams are read to the end. This can take longer than the command itself:
+     * a background process started by the command inherits its output streams and keeps them open.
+     *
+     * @return {@code false} if the streams are still open after the given time
+     */
+    private static boolean waitForOutput(Future<Void> outputFuture, long timeoutNanos)
+            throws IOException, InterruptedException {
         try {
-            return future.get(2, TimeUnit.SECONDS);
-        } catch (Exception ignored) {
-            return "";
+            outputFuture.get(timeoutNanos, TimeUnit.NANOSECONDS);
+            return true;
+        } catch (java.util.concurrent.TimeoutException e) {
+            return false;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof UncheckedIOException uncheckedIOException) {
+                cause = uncheckedIOException.getCause();
+            }
+            throw new IOException("Failed to read process output", cause);
         }
     }
 
-    private static String readStreamUnchecked(InputStream is, int maxBytes, AtomicBoolean timedOut) {
+    private static void readStreamUnchecked(InputStream is, OutputTail output, AtomicBoolean timedOut) {
         try {
-            return readStream(is, maxBytes, timedOut);
+            readStream(is, output, timedOut);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
-    private static String readStream(InputStream is, int maxBytes, AtomicBoolean timedOut) throws IOException {
-        ArrayDeque<String> lines = new ArrayDeque<>();
-        int totalLines = 0;
-        int bytesInDeque = 0;
+    private static void readStream(InputStream is, OutputTail output, AtomicBoolean timedOut) throws IOException {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(is))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                totalLines++;
-                int lineBytes = line.length() + 1; // approximate (newline)
-                lines.addLast(line);
-                bytesInDeque += lineBytes;
-                // Evict oldest lines until we are within the limit
-                while (bytesInDeque > maxBytes && lines.size() > 1) {
-                    String evicted = lines.removeFirst();
-                    bytesInDeque -= evicted.length() + 1;
-                }
+                output.addLine(line);
             }
         } catch (IOException e) {
             if (timedOut.get()) {
@@ -189,19 +190,53 @@ class ShellCommandRunner {
                 throw e; // Real I/O error on the happy path - propagate
             }
         }
-        int droppedLines = totalLines - lines.size();
-        StringBuilder sb = new StringBuilder();
-        if (droppedLines > 0) {
-            sb.append("[truncated: showing last ").append(lines.size())
-                    .append(" of ").append(totalLines).append(" lines]\n");
+    }
+
+    /**
+     * Keeps the last lines of an output stream. The lines read so far are available
+     * even if the thread that reads the stream is still blocked.
+     */
+    private static class OutputTail {
+
+        private final int maxBytes;
+        private final ArrayDeque<String> lines = new ArrayDeque<>();
+        private int totalLines = 0;
+        private int bytesInDeque = 0;
+
+        OutputTail(int maxBytes) {
+            this.maxBytes = maxBytes;
         }
-        for (String line : lines) {
-            if (!sb.isEmpty() && sb.charAt(sb.length() - 1) != '\n') {
-                sb.append('\n');
+
+        synchronized void addLine(String line) {
+            totalLines++;
+            int lineBytes = line.length() + 1; // approximate (newline)
+            lines.addLast(line);
+            bytesInDeque += lineBytes;
+
+            // Evict oldest lines until we are within the limit
+            while (bytesInDeque > maxBytes && lines.size() > 1) {
+                String evicted = lines.removeFirst();
+                bytesInDeque -= evicted.length() + 1;
             }
-            sb.append(line);
         }
-        return sb.toString();
+
+        @Override
+        public synchronized String toString() {
+            int droppedLines = totalLines - lines.size();
+            StringBuilder sb = new StringBuilder();
+            if (droppedLines > 0) {
+                sb.append("[truncated: showing last ").append(lines.size())
+                        .append(" of ").append(totalLines).append(" lines]\n");
+            }
+
+            for (String line : lines) {
+                if (!sb.isEmpty() && sb.charAt(sb.length() - 1) != '\n') {
+                    sb.append('\n');
+                }
+                sb.append(line);
+            }
+            return sb.toString();
+        }
     }
 
     private static boolean isWindows() {
